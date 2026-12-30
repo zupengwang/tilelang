@@ -8,6 +8,8 @@ tile using ordinary CUDA-core fused multiply-add instructions.
 
 from __future__ import annotations
 
+from math import gcd, prod
+
 from tilelang.tileop.gemm.gemm_base import GemmBase
 from tilelang.utils.language import is_fragment, is_full_region
 from tilelang import language as T
@@ -20,42 +22,60 @@ from tvm import tirx
 GEMM_INST_FMA = "cuda.fma"
 
 
-def _linear_fragment(local_buf, thread_nums: int) -> T.Fragment:
-    """Round-robin a multi-dim fragment across threads.
+def _row_fragment(shape, thread_nums: int) -> T.Fragment:
+    """Keep each row on the same group of lanes across different column extents."""
+    rows, cols = prod(map(int, shape[:-1])), int(shape[-1])
+    threads = int(thread_nums)
+    # Fragment inversion needs a rectangular domain. Use equally sized row
+    # groups even when the row count is not a multiple of the block size.
+    groups = min(rows, threads)
+    while rows % groups:
+        groups -= 1
+    # Row reductions shuffle within power-of-two groups of lanes, and
+    # require a whole number of participating warps for cross-lane reductions.
+    lanes = 1
+    while lanes < 32 and rows * (2 * lanes) <= threads:
+        lanes *= 2
+    if groups * lanes % 32:
+        lanes = 1
+    # If a row cannot be split evenly, replicate its column partitions so
+    # that every lane in the group still owns that row.
+    split = gcd(lanes, cols)
+    replicas = lanes // split
 
-    The buffer is flattened in row-major order and each element ``flat`` is
-    mapped to ``(flat % thread_nums, flat // thread_nums)``: thread id
-    and per-thread local index. This is the simplest layout that gives every
-    thread an equal share of the tile. The FMA path is a correctness fallback,
-    not a performance-tuned replacement for tensor-core MMA.
-    """
-    shape = list(local_buf.shape)
-    strides = [1 for _ in shape]
-    for idx in range(len(shape) - 2, -1, -1):
-        strides[idx] = strides[idx + 1] * shape[idx + 1]
+    def forward(*args):
+        indices = args[: len(shape)]
+        replica = args[-1].var if replicas > 1 else 0
+        row = 0
+        for index, extent in zip(indices[:-1], shape[:-1], strict=True):
+            row = row * extent + index
+        col = indices[-1]
+        thread = (row % groups) * lanes + replica * split + col % split
+        local = (row // groups) * (cols // split) + col // split
+        return thread, local
 
-    def forward(*indices):
-        flat = 0
-        for index, stride in zip(indices, strides, strict=True):
-            flat += index * stride
-        return flat % thread_nums, flat // thread_nums
+    return T.Fragment(shape, forward_fn=forward, replicate=replicas)
 
-    return T.Fragment(shape, forward_fn=forward)
+
+def _owned_elements(layout, thread_var):
+    """Invert (register, thread) to the matrix coordinates and replica id."""
+    inverse = layout.inverse()
+    size, threads = inverse.get_input_shape()
+
+    def indices(local):
+        # GEMM regions have unit leading extents. The inverse appends the
+        # replica id after the logical buffer coordinates.
+        return inverse.map_forward_index([local, thread_var])[-3:]
+
+    return size, threads, indices
 
 
 class GemmFMA(GemmBase):
     """CUDA scalar FMA fallback for GEMM combinations without tensor-core MMA."""
 
     def infer_layout(self, target: Target, thread_nums: int):
-        """Assign the linear fragment layout to any fragment operand."""
-        layouts = {}
-        if is_fragment(self.A):
-            layouts[self.A] = _linear_fragment(self.A, thread_nums)
-        if is_fragment(self.B):
-            layouts[self.B] = _linear_fragment(self.B, thread_nums)
-        if is_fragment(self.C):
-            layouts[self.C] = _linear_fragment(self.C, thread_nums)
-        return layouts
+        """Group fragment operands by their physical rows, before transposing."""
+        return {buf: _row_fragment(buf.shape, thread_nums) for buf in (self.A, self.B, self.C) if is_fragment(buf)}
 
     def lower(
         self,
@@ -118,127 +138,52 @@ class GemmFMA(GemmBase):
         thread_nums = thread_bounds.extent
         thread_var = thread_var - thread_bounds.min
 
-        if stage_A and stage_B:
+        c_fragment = is_fragment(C_buf)
+        c_layout = layout_map[C_buf] if c_fragment else _row_fragment([M, N], thread_nums)
+        c_size, c_threads, c_indices = _owned_elements(c_layout, thread_var)
+        a_prefix = () if stage_A else tuple(A_other)
+        b_prefix = () if stage_B else tuple(B_other)
 
-            @T.prim_func
-            def _gemm_fma() -> None:
-                """Stage fragment operands, then accumulate C via scalar FMA."""
-                A_stage = T.alloc_shared((a_rows, a_cols), a_dtype)
-                B_stage = T.alloc_shared((b_rows, b_cols), b_dtype)
-                accum = T.alloc_local((1,), accum_dtype)
+        @T.macro
+        def stage(src, dst, prefix):
+            # Follow the producer's actual layout. Only one replica may write
+            # each shared element, even if multiple lanes have a copy.
+            size, threads, indices = _owned_elements(layout_map[src], thread_var)
+            if thread_var < threads:
+                for local in T.serial(size):
+                    row, col, replica = indices(local)
+                    if replica == 0:
+                        dst[row, col] = src[tuple(prefix) + (row, col)]
 
-                for a_flat in T.serial(thread_var, a_rows * a_cols, thread_nums):
-                    ai = a_flat // a_cols
-                    aj = a_flat % a_cols
-                    A_stage[ai, aj] = A_buf[tuple(A_other) + (a0 + ai, a1 + aj)]
-                for b_flat in T.serial(thread_var, b_rows * b_cols, thread_nums):
-                    bi = b_flat // b_cols
-                    bj = b_flat % b_cols
-                    B_stage[bi, bj] = B_buf[tuple(B_other) + (b0 + bi, b1 + bj)]
-                # Fragment staging is a cross-thread gather; consumers read all staged elements.
+        @T.prim_func
+        def _gemm_fma() -> None:
+            A = T.alloc_shared((a_rows, a_cols), a_dtype) if stage_A else A_buf
+            B = T.alloc_shared((b_rows, b_cols), b_dtype) if stage_B else B_buf
+            accum = T.alloc_local((1,), accum_dtype)
+
+            if stage_A:
+                stage(A_buf, A, A_other)
+            if stage_B:
+                stage(B_buf, B, B_other)
+            if stage_A or stage_B:
                 T.sync_threads()
 
-                for c_flat in T.serial(thread_var, M * N, thread_nums):
-                    i = c_flat // N
-                    j = c_flat % N
-                    if clear_accum:
-                        accum[0] = T.cast(0, accum_dtype)
-                    else:
-                        accum[0] = T.cast(C_buf[tuple(C_other) + (c0 + i, c1 + j)], accum_dtype)
-                    for k in T.serial(K):
-                        a_i = k if trans_A else i
-                        a_j = i if trans_A else k
-                        b_i = j if trans_B else k
-                        b_j = k if trans_B else j
-                        accum[0] += T.cast(A_stage[a_i, a_j], accum_dtype) * T.cast(B_stage[b_i, b_j], accum_dtype)
-                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = accum[0]
-
-        elif stage_A:
-
-            @T.prim_func
-            def _gemm_fma() -> None:
-                """Stage fragment A, then accumulate C via scalar FMA."""
-                A_stage = T.alloc_shared((a_rows, a_cols), a_dtype)
-                accum = T.alloc_local((1,), accum_dtype)
-
-                for a_flat in T.serial(thread_var, a_rows * a_cols, thread_nums):
-                    ai = a_flat // a_cols
-                    aj = a_flat % a_cols
-                    A_stage[ai, aj] = A_buf[tuple(A_other) + (a0 + ai, a1 + aj)]
-                # Fragment staging is a cross-thread gather; consumers read all staged elements.
-                T.sync_threads()
-
-                for c_flat in T.serial(thread_var, M * N, thread_nums):
-                    i = c_flat // N
-                    j = c_flat % N
-                    if clear_accum:
-                        accum[0] = T.cast(0, accum_dtype)
-                    else:
-                        accum[0] = T.cast(C_buf[tuple(C_other) + (c0 + i, c1 + j)], accum_dtype)
-                    for k in T.serial(K):
-                        a_i = k if trans_A else i
-                        a_j = i if trans_A else k
-                        b_i = j if trans_B else k
-                        b_j = k if trans_B else j
-                        accum[0] += T.cast(A_stage[a_i, a_j], accum_dtype) * T.cast(
-                            B_buf[tuple(B_other) + (b0 + b_i, b1 + b_j)], accum_dtype
-                        )
-                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = accum[0]
-
-        elif stage_B:
-
-            @T.prim_func
-            def _gemm_fma() -> None:
-                """Stage fragment B, then accumulate C via scalar FMA."""
-                B_stage = T.alloc_shared((b_rows, b_cols), b_dtype)
-                accum = T.alloc_local((1,), accum_dtype)
-
-                for b_flat in T.serial(thread_var, b_rows * b_cols, thread_nums):
-                    bi = b_flat // b_cols
-                    bj = b_flat % b_cols
-                    B_stage[bi, bj] = B_buf[tuple(B_other) + (b0 + bi, b1 + bj)]
-                # Fragment staging is a cross-thread gather; consumers read all staged elements.
-                T.sync_threads()
-
-                for c_flat in T.serial(thread_var, M * N, thread_nums):
-                    i = c_flat // N
-                    j = c_flat % N
-                    if clear_accum:
-                        accum[0] = T.cast(0, accum_dtype)
-                    else:
-                        accum[0] = T.cast(C_buf[tuple(C_other) + (c0 + i, c1 + j)], accum_dtype)
-                    for k in T.serial(K):
-                        a_i = k if trans_A else i
-                        a_j = i if trans_A else k
-                        b_i = j if trans_B else k
-                        b_j = k if trans_B else j
-                        accum[0] += T.cast(A_buf[tuple(A_other) + (a0 + a_i, a1 + a_j)], accum_dtype) * T.cast(
-                            B_stage[b_i, b_j], accum_dtype
-                        )
-                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = accum[0]
-
-        else:
-
-            @T.prim_func
-            def _gemm_fma() -> None:
-                """Accumulate C via scalar FMA."""
-                accum = T.alloc_local((1,), accum_dtype)
-
-                for c_flat in T.serial(thread_var, M * N, thread_nums):
-                    i = c_flat // N
-                    j = c_flat % N
-                    if clear_accum:
-                        accum[0] = T.cast(0, accum_dtype)
-                    else:
-                        accum[0] = T.cast(C_buf[tuple(C_other) + (c0 + i, c1 + j)], accum_dtype)
-                    for k in T.serial(K):
-                        a_i = k if trans_A else i
-                        a_j = i if trans_A else k
-                        b_i = j if trans_B else k
-                        b_j = k if trans_B else j
-                        accum[0] += T.cast(A_buf[tuple(A_other) + (a0 + a_i, a1 + a_j)], accum_dtype) * T.cast(
-                            B_buf[tuple(B_other) + (b0 + b_i, b1 + b_j)], accum_dtype
-                        )
-                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = accum[0]
+            if thread_var < c_threads:
+                for local in T.serial(c_size):
+                    i, j, replica = c_indices(local)
+                    if c_fragment or replica == 0:
+                        if clear_accum:
+                            accum[0] = T.cast(0, accum_dtype)
+                        else:
+                            accum[0] = T.cast(C_buf[tuple(C_other) + (c0 + i, c1 + j)], accum_dtype)
+                        for k in T.serial(K):
+                            a_i = k if trans_A else i
+                            a_j = i if trans_A else k
+                            b_i = j if trans_B else k
+                            b_j = k if trans_B else j
+                            accum[0] += T.cast(A[a_prefix + (a0 + a_i, a1 + a_j)], accum_dtype) * T.cast(
+                                B[b_prefix + (b0 + b_i, b1 + b_j)], accum_dtype
+                            )
+                        C_buf[tuple(C_other) + (c0 + i, c1 + j)] = accum[0]
 
         return _Simplify(_gemm_fma, inline_let=True)
